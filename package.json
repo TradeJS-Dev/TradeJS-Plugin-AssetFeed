@@ -1,0 +1,74 @@
+{
+  "name": "@tradejs/plugin-assetfeed",
+  "version": "0.1.0",
+  "description": "Measures daily crypto mention spikes and sentiment with independent AssetFeed time series for TradeJS.",
+  "type": "module",
+  "packageManager": "yarn@4.13.0",
+  "engines": {
+    "node": "24.x"
+  },
+  "keywords": [
+    "tradejs",
+    "trading",
+    "plugin",
+    "data-provider",
+    "backtesting",
+    "crypto",
+    "assetfeed",
+    "mentions",
+    "sentiment",
+    "ai",
+    "claude",
+    "codex"
+  ],
+  "homepage": "https://tradejs.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TradeJS-Dev/TradeJS-Plugin-AssetFeed"
+  },
+  "bugs": {
+    "url": "https://github.com/TradeJS-Dev/TradeJS-Plugin-AssetFeed/issues"
+  },
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.ru.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    }
+  },
+  "sideEffects": false,
+  "devDependencies": {
+    "@tradejs/types": "^3.1.30",
+    "prettier": "^3.6.2",
+    "tsup": "^8.5.1",
+    "typescript": "^5.9.2"
+  },
+  "scripts": {
+    "build": "tsup",
+    "format:check": "prettier --check .",
+    "test": "node --test test/*.test.mjs",
+    "typecheck": "tsc -p ./tsconfig.json --noEmit",
+    "checks": "yarn format:check && yarn typecheck && yarn build && yarn test",
+    "prettify": "prettier --write .",
+    "prepack": "yarn build"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "license": "MIT",
+  "author": "aleksnick (https://github.com/aleksnick)",
+  "peerDependencies": {
+    "@tradejs/types": "^3.1.30"
+  },
+  "prettier": {
+    "singleQuote": true
+  }
+}

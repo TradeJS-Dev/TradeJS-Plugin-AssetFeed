@@ -1,6 +1,6 @@
 {
   "name": "@tradejs/plugin-assetfeed",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Measures daily crypto mention spikes and sentiment with independent AssetFeed time series for TradeJS.",
   "type": "module",
   "packageManager": "yarn@4.13.0",

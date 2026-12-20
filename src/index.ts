@@ -3,6 +3,18 @@ import {
   field,
   source,
   observe,
+  mentionsProjection,
+  yesterday,
+  twoDaysAgo,
+  sentiment,
+  bybitYesterday,
+  bybitTwoDaysAgo,
+  bybitSentiment,
+  isMentions,
+  isBybit,
+  type Feed,
+  targetEnd,
+  type MentionsVersion,
   type Reader,
   type Request,
   type IO,
@@ -12,15 +24,28 @@ import {
 import { mappings, resource, collect, settings } from './collect';
 export { planCollection } from './collect';
 export {
+  collectDue,
+  schedule,
+  newState,
+  type CollectionState,
+  type Plan,
+} from './scheduler';
+export { bybitResources, bybitSymbols, listBybitSymbols } from './catalog';
+export {
   beforeEntryGate,
+  createMentionFilter,
+  diagnoseSpikes,
+  type SpikeDecision,
   createEntryGate,
   reportSpikes,
   type SpikePolicy,
 } from './gate';
 
-function project(reader: Reader, p: Values, mentions: boolean): Projection {
+function project(reader: Reader, p: Values, spec: Feed): Projection {
   const { asOf, subject } = reader;
-  const periodEnd = Math.floor(asOf / day) * day;
+  const periodEnd = targetEnd(asOf, spec.offsetMs);
+  const n = settings(p, spec).baselineDays ?? 0;
+  let identity: { slug: string; assetId: number } | undefined;
   const points = new Map<number, number | null>();
   for (const row of reader.rows) {
     if (
@@ -32,6 +57,16 @@ function project(reader: Reader, p: Values, mentions: boolean): Projection {
       row.end % day
     )
       continue;
+    if (isBybit(spec) && row.end >= periodEnd - n * day) {
+      const { slug, assetId } = row.value;
+      if (
+        typeof slug !== 'string' ||
+        typeof assetId !== 'number' ||
+        (identity && (identity.slug !== slug || identity.assetId !== assetId))
+      )
+        return { status: 'unavailable', values: {} };
+      identity = { slug, assetId };
+    }
     const v = row.value.amount;
     if (v === null || (typeof v === 'number' && Number.isFinite(v)))
       points.set(row.end, v);
@@ -39,7 +74,7 @@ function project(reader: Reader, p: Values, mentions: boolean): Projection {
   if (!points.has(periodEnd))
     return { values: {}, status: points.size ? 'stale' : 'unavailable' };
   const value = points.get(periodEnd) ?? null;
-  if (!mentions)
+  if (!isMentions(spec))
     return {
       periodEnd,
       values: { sentimentIndex: value },
@@ -47,7 +82,6 @@ function project(reader: Reader, p: Values, mentions: boolean): Projection {
         ? { missing: { sentimentIndex: 'insufficient_posts' } }
         : {}),
     };
-  const n = settings(p, true).baselineDays!;
   let sum = 0,
     complete = true;
   for (let i = 1; i <= n; i++) {
@@ -79,50 +113,77 @@ function project(reader: Reader, p: Values, mentions: boolean): Projection {
       values,
       missing: { mentionsMultiple: 'zero_baseline' },
     };
-  return { periodEnd, values };
+  return { periodEnd, values, ...(identity ? { diagnostics: identity } : {}) };
 }
 const target = (unit: string, description: string) =>
   field('target', unit, description);
-function dataset(
-  mentions: boolean,
-  fields: Record<string, ReturnType<typeof target>>,
-) {
+function dataset(spec: Feed) {
+  const { id, projectionVersion, schemaVersion, offsetMs } = spec;
+  const mentions = isMentions(spec);
+  const fields: Record<string, ReturnType<typeof target>> = mentions
+    ? {
+        mentions1d: target(
+          'count',
+          !offsetMs
+            ? 'Mentions during the previous UTC day'
+            : 'Mentions two UTC days ago',
+        ),
+        mentionsBaseline: target(
+          'count',
+          'Mean mentions over the preceding full days',
+        ),
+        mentionsMultiple: target(
+          'ratio',
+          'Mentions relative to their previous mean',
+        ),
+      }
+    : {
+        sentimentIndex: target('index', 'Asset sentiment on a 0 to 100 scale'),
+      };
   return {
     ...source,
-    id: mentions ? 'assetfeed.mentions' : 'assetfeed.sentiment',
+    id,
+    schemaVersion,
+    projectionVersion,
     observeOnly: !mentions,
-    subject: { kind: 'mapped' as const, mappings },
+    subject: isBybit(spec)
+      ? { kind: 'symbol' as const }
+      : { kind: 'mapped' as const, mappings },
     lookbackMs: (mentions ? 365 : 3) * day,
-    maxAgeMs: day,
+    maxAgeMs: day + offsetMs,
     fields,
     resources: {
       search: resource('search_cryptos'),
       series: resource(mentions ? 'get_chart_data' : 'get_market_index'),
     },
-    parseParams: (raw: unknown) => settings(raw, mentions),
-    collect: (q: Request, io: IO) => collect(q, io, mentions),
-    project: (r: Reader, p: Values) => project(r, p, mentions),
+    parseParams: (raw: unknown) => settings(raw, spec),
+    collect: (q: Request, io: IO) => collect(q, io, spec),
+    project: (r: Reader, p: Values) => project(r, p, spec),
   };
 }
 const datasets = [
-  dataset(true, {
-    mentions1d: target('count', 'Mentions during the previous UTC day'),
-    mentionsBaseline: target(
-      'count',
-      'Mean mentions over the preceding full days',
-    ),
-    mentionsMultiple: target(
-      'ratio',
-      'Mentions relative to their previous mean',
-    ),
-  }),
-  dataset(false, {
-    sentimentIndex: target('index', 'Asset sentiment on a 0 to 100 scale'),
-  }),
-];
+  yesterday,
+  sentiment,
+  twoDaysAgo,
+  bybitYesterday,
+  bybitTwoDaysAgo,
+  bybitSentiment,
+].map(dataset);
 export const dataProviderEntries = [
   { id: 'assetfeed', apiVersion: 1, datasets },
 ] as const;
-export const observeInputs = datasets.map((d) =>
-  observe(d.id, d.parseParams({})),
+export function mentionsInput(projectionVersion: MentionsVersion = 1) {
+  const spec = mentionsProjection(projectionVersion);
+  return observe(spec, settings({}, spec));
+}
+export function bybitMentionsInput(projectionVersion: MentionsVersion) {
+  const spec = mentionsProjection(projectionVersion, true);
+  return observe(spec, settings({}, spec));
+}
+export const bybitSentimentInput = observe(
+  bybitSentiment,
+  settings({}, bybitSentiment),
+);
+export const observeInputs = [yesterday, sentiment].map((spec) =>
+  observe(spec, settings({}, spec)),
 );

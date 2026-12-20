@@ -46,17 +46,22 @@ const series =
   ({ resource, query }) =>
     resource === 'search'
       ? query.cursor
-        ? { results: [{ symbol: 'BTC', slug: 'bitcoin' }] }
+        ? {
+            success: true,
+            data: [{ id: 1, symbol: 'BTC', slug: 'bitcoin' }],
+            meta: { next_cursor: null, has_more: false },
+          }
         : {
             success: true,
-            data: { results: [{ symbol: 'BTC', slug: 'other' }] },
-            meta: { next_cursor: 'p2' },
+            data: [{ id: 2, symbol: 'BTC', slug: 'other' }],
+            meta: { next_cursor: 'p2', has_more: true },
           }
       : {
           success: true,
           data: { asset: { class: 'crypto', identifier: 'bitcoin' }, ...data },
         };
 const policy = { minMentions: 100, spikeMultiplier: 3, version: 1 };
+const delayedPolicy = { ...policy, projectionVersion: 2 };
 const at = today + 1800000;
 function project(ds, rows, asOf = at, p = {}) {
   const x = ds.project({ asOf, subject: 'bitcoin', rows }, p);
@@ -67,6 +72,138 @@ function project(ds, rows, asOf = at, p = {}) {
     ...x,
   };
 }
+test('opts into D-2 without changing the default jobs or observing both feeds', () => {
+  const delayed = pkg.mentionsInput(2);
+  assert.deepEqual(
+    pkg.observeInputs.map(({ dataset, projectionVersion, mode }) => [
+      dataset,
+      projectionVersion,
+      mode,
+    ]),
+    [
+      ['assetfeed.mentions', 1, 'observe'],
+      ['assetfeed.sentiment', 1, 'observe'],
+    ],
+  );
+  assert.deepEqual(pkg.mentionsInput(1), pkg.observeInputs[0]);
+  assert.deepEqual(delayed, {
+    ...pkg.observeInputs[0],
+    dataset: 'assetfeed.mentionsD2',
+    schemaVersion: 1,
+    projectionVersion: 2,
+    mode: 'observe',
+  });
+  for (const version of [undefined, 2]) {
+    const { jobs } = pkg.planCollection(['BTCUSDT'], today, version);
+    assert.deepEqual(
+      jobs.map((job) => job.dataset),
+      [
+        version === 2 ? delayed.dataset : 'assetfeed.mentions',
+        'assetfeed.sentiment',
+      ],
+    );
+  }
+  assert.throws(() => pkg.mentionsInput(3));
+});
+
+test('a paid summary is usable on receipt, with noon UTC as the diagnostic estimate', async () => {
+  const noon = today + day / 2;
+  const answer = series({ series: amount() });
+  const page = await collect(mentions, answer, {
+    ...options,
+    operation: 'backfill',
+    params: { reconstructionDelayMs: day / 2 },
+  });
+  assert.equal(page.rows[0].provenance, 'reconstructed');
+  assert.equal(page.rows[0].availableAt, noon);
+  assert.equal(project(mentions, page.rows, noon - 1).status, 'stale');
+  const gate = pkg.createEntryGate(policy, () => {});
+  const check = (rows, time) =>
+    gate({
+      decision: { orderPlan: {} },
+      providers: { [mentions.id]: project(mentions, rows, time) },
+    });
+  assert.equal((await check(page.rows, noon - 1)).allow, true);
+  assert.equal((await check(page.rows, noon)).allow, false);
+  const live = await collect(mentions, answer, options);
+  const early = observed(live.rows, noon - 60000);
+  assert.equal((await check(early, noon - 1)).allow, false);
+  const late = observed(live.rows, noon + 60000);
+  assert.equal((await check(late, noon)).allow, true);
+  assert.equal((await check(late, noon + 60000)).allow, false);
+});
+
+test('a 24h delay leaves D-1 missing and exposes exactly D-2 with its own baseline', async () => {
+  const delayed = entry.datasets.find((d) => d.id === 'assetfeed.mentionsD2');
+  assert.ok(delayed);
+  const history = Array.from({ length: 30 }, (_, i) => ({
+    date: date(i + 1),
+    value: i === 1 ? 120 : 40,
+  }));
+  const page = await collect(delayed, series({ series: history }), {
+    ...options,
+    from: today - 30 * day,
+    operation: 'backfill',
+    params: { reconstructionDelayMs: day },
+  });
+  assert.equal(page.rows[1].availableAt, today);
+  const rows = page.rows;
+  const end = today + day - 1;
+  assert.equal(project(mentions, rows, end).status, 'stale');
+  const bothVisible = rows.map((row) => ({ ...row, availableAt: today }));
+  assert.equal(project(mentions, bothVisible, end).values.mentions1d, 40);
+  assert.equal(project(delayed, bothVisible, end).values.mentions1d, 120);
+  const slice = project(delayed, rows, today);
+  assert.equal(slice.periodEnd, today - day);
+  assert.deepEqual(slice.values, {
+    mentions1d: 120,
+    mentionsBaseline: 40,
+    mentionsMultiple: 3,
+  });
+  assert.throws(() => pkg.beforeEntryGate(slice, 'new', policy), /mismatch/);
+  assert.equal(pkg.beforeEntryGate(slice, 'new', delayedPolicy).allow, false);
+  const inputs = {
+    [mentions.id]: project(mentions, rows, end),
+    [delayed.id]: project(delayed, rows, end),
+  };
+  const audit = [];
+  const gate = pkg.createEntryGate(delayedPolicy, (record) => {
+    audit.push(record);
+  });
+  const decision = { orderPlan: {} };
+  assert.equal((await gate({ providers: inputs, decision })).allow, false);
+  assert.equal(audit[0].date, date(2));
+  assert.equal(audit[0].projectionVersion, 2);
+  await assert.rejects(
+    gate({
+      providers: { [mentions.id]: slice },
+      decision,
+    }),
+    /mismatch/,
+  );
+  const item = {
+    symbol: 'BTCUSDT',
+    intent: 'new',
+    inputs,
+    snapshot: { hash: 'pinned' },
+  };
+  assert.equal(pkg.reportSpikes([item], delayedPolicy).wouldReject, 1);
+  assert.throws(() => pkg.reportSpikes([item], policy), /mismatch/);
+  assert.equal(
+    pkg.reportSpikes([item], { ...policy, projectionVersion: 1 }).missing,
+    1,
+  );
+  const next = project(delayed, rows, today + day);
+  assert.equal(next.values.mentions1d, 40);
+  assert.equal(
+    (await gate({ providers: { [delayed.id]: next }, decision })).allow,
+    true,
+  );
+  assert.equal(audit.length, 1);
+  assert.equal(project(delayed, rows.slice(2), end).status, 'stale');
+  assert.equal(project(delayed, rows.slice(0, -1), end).status, 'partial');
+});
+
 test('checks directory pages, ignores the open day and gates only a fresh entry', async () => {
   const page = await collect(mentions, series({ series: amount() }), options);
   assert.equal(page.rows.length, 29);
@@ -152,7 +289,10 @@ test('rejects ambiguous identity, unverified symbols, duplicates and unbounded h
   await assert.rejects(
     collect(
       mentions,
-      () => ({ results: Array(2).fill({ slug: 'bitcoin', symbol: 'BTC' }) }),
+      () => ({
+        success: true,
+        data: Array(2).fill({ id: 1, slug: 'bitcoin', symbol: 'BTC' }),
+      }),
       options,
     ),
     /ambiguous/,

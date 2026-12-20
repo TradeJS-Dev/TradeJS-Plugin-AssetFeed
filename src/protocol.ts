@@ -1,63 +1,84 @@
-import type { AiFeaturePrimitive } from '@tradejs/types';
-// Minimal structural subset while published types predate data providers.
-// test/host-contract.mts checks the built declarations against TradeJS.
-export type Values = Readonly<Record<string, AiFeaturePrimitive>>;
-export type Request = {
-  from: number;
-  to: number;
-  subjects: readonly string[];
-  operation: 'sync' | 'backfill';
-  params: Values;
-  maxRequests: number;
-  signal: AbortSignal;
-};
-export interface IO {
-  read(input: {
-    resource: string;
-    query: Readonly<Record<string, string>>;
-  }): AsyncIterable<Uint8Array>;
-}
-export type Origin = {
-  subject: string;
-  provenance: 'observed' | 'reconstructed';
-  availableAt?: number;
-};
-type Period = { kind: 'period'; start: number; end: number };
-type Tick = { kind: 'tick'; eventAt: number; sequence: string };
-export type Row = Origin &
-  Period & {
-    key: string;
-    publishedAt: null;
-    value: Values;
-  };
-export type Coverage = Origin & { from: number; to: number };
+import type {
+  DataRequest as Request,
+  CollectorIO as IO,
+  DataRecord,
+  DataCoverageInterval,
+  DataParams as Values,
+} from '@tradejs/types';
+export type { Request, IO, Values };
+export type {
+  DataReader as Reader,
+  DataProjection as Projection,
+} from '@tradejs/types';
+export type Origin = Pick<DataRecord, 'subject' | 'provenance' | 'availableAt'>;
+export type Row = DataRecord;
 export type Page = {
   rows: Row[];
   rechecks?: Row[];
-  coverage: Coverage[];
+  coverage: DataCoverageInterval[];
   cursor: null;
   complete: true;
 };
-export type Observation = (Period | Tick | { kind: 'event' }) & {
-  subject: string;
-  value: Values;
-  availableAt: number;
-  observedAt: number;
-};
-export type Reader = {
-  subject: string;
-  asOf: number;
-  rows: readonly Observation[];
-};
-export type Projection = {
-  values: Values;
-  periodEnd?: number;
-  missing?: Record<string, string>;
-  status?: 'partial' | 'unavailable' | 'stale';
-  diagnostics?: Values;
-};
 
 export const day = 86400000;
+export const yesterday = {
+  id: 'assetfeed.mentions',
+  schemaVersion: 1,
+  projectionVersion: 1,
+  offsetMs: 0,
+} as const;
+export const twoDaysAgo = {
+  id: 'assetfeed.mentionsD2',
+  schemaVersion: 1,
+  projectionVersion: 2,
+  offsetMs: day,
+} as const;
+export const sentiment = {
+  id: 'assetfeed.sentiment',
+  schemaVersion: 1,
+  projectionVersion: 1,
+  offsetMs: 0,
+} as const;
+export const bybitYesterday = {
+  ...yesterday,
+  id: 'assetfeed.bybitMentions',
+  schemaVersion: 2,
+} as const;
+export const bybitTwoDaysAgo = {
+  ...twoDaysAgo,
+  id: 'assetfeed.bybitMentionsD2',
+  schemaVersion: 2,
+} as const;
+export const bybitSentiment = {
+  ...sentiment,
+  id: 'assetfeed.bybitSentiment',
+  schemaVersion: 2,
+} as const;
+export const mentionFeeds = [
+  yesterday,
+  twoDaysAgo,
+  bybitYesterday,
+  bybitTwoDaysAgo,
+] as const;
+export type Feed =
+  (typeof mentionFeeds)[number] | typeof sentiment | typeof bybitSentiment;
+export const isBybit = (spec: Feed) => spec.schemaVersion === 2;
+export const isMentions = (spec: Feed) =>
+  spec.id !== sentiment.id && spec.id !== bybitSentiment.id;
+export type MentionsVersion = 1 | 2;
+export function mentionsProjection(
+  projectionVersion: MentionsVersion = 1,
+  bybit = false,
+) {
+  if (projectionVersion === yesterday.projectionVersion)
+    return bybit ? bybitYesterday : yesterday;
+  if (projectionVersion === twoDaysAgo.projectionVersion)
+    return bybit ? bybitTwoDaysAgo : twoDaysAgo;
+  throw Error('Unsupported mentions projection');
+}
+export function targetEnd(asOf: number, offsetMs: number) {
+  return Math.floor(asOf / day) * day - offsetMs;
+}
 export function object(x: unknown): Record<string, unknown> {
   if (!x || typeof x !== 'object' || Array.isArray(x))
     throw Error('Expected object');
@@ -118,17 +139,19 @@ export function field(
 ) {
   return { scope, unit, description, ai: false };
 }
-export const version = { schemaVersion: 1, projectionVersion: 1 } as const;
 export const source = {
-  ...version,
   kind: 'features',
   discrete: true,
   observeOnly: true,
   subject: { kind: 'global' },
 } as const;
-export const observe = (dataset: string, params: Values) => ({
-  dataset,
-  ...version,
+export const observe = <V extends number, S extends number>(
+  spec: { id: string; projectionVersion: V; schemaVersion: S },
+  params: Values,
+) => ({
+  dataset: spec.id,
+  schemaVersion: spec.schemaVersion,
+  projectionVersion: spec.projectionVersion,
   mode: 'observe' as const,
   params,
 });

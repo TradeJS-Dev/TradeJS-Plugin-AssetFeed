@@ -45,7 +45,10 @@
   },
   "sideEffects": false,
   "devDependencies": {
-    "@tradejs/types": "^3.1.30",
+    "@tradejs/infra": "^3.1.31-beta.352",
+    "@tradejs/node": "^3.1.31-beta.352",
+    "@tradejs/types": "^3.1.31-beta.352",
+    "@types/node": "^24",
     "prettier": "^3.6.2",
     "tsup": "^8.5.1",
     "typescript": "^5.9.2"
@@ -66,9 +69,14 @@
   "license": "MIT",
   "author": "aleksnick (https://github.com/aleksnick)",
   "peerDependencies": {
-    "@tradejs/types": "^3.1.30"
+    "@tradejs/infra": "^3.1.31-beta.352",
+    "@tradejs/node": "^3.1.31-beta.352",
+    "@tradejs/types": "^3.1.31-beta.352"
   },
   "prettier": {
     "singleQuote": true
+  },
+  "bin": {
+    "tradejs-assetfeed": "./dist/cli.js"
   }
 }

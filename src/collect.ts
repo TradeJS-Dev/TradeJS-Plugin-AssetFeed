@@ -1,5 +1,11 @@
+import { bybitTicker, resolveAsset } from './catalog';
 import {
   day,
+  isBybit,
+  isMentions,
+  type Feed,
+  mentionsProjection,
+  sentiment,
   origin,
   delayOf,
   integer,
@@ -7,6 +13,7 @@ import {
   list,
   read,
   params,
+  type MentionsVersion,
   type Request,
   type IO,
   type Page,
@@ -22,8 +29,13 @@ export const mappings = [
     availableAt: Date.UTC(2026, 11, 14),
   },
 ];
-export function planCollection(symbols: readonly string[], asOf: number) {
+export function planCollection(
+  symbols: readonly string[],
+  asOf: number,
+  projectionVersion: MentionsVersion = 1,
+) {
   integer(asOf, 0);
+  const mentions = mentionsProjection(projectionVersion);
   const jobs: { dataset: string; subjects: string[] }[] = [],
     unmapped: string[] = [];
   for (const symbol of new Set(symbols)) {
@@ -38,7 +50,7 @@ export function planCollection(symbols: readonly string[], asOf: number) {
       unmapped.push(symbol);
       continue;
     }
-    for (const dataset of ['assetfeed.mentions', 'assetfeed.sentiment'])
+    for (const dataset of [mentions.id, sentiment.id])
       jobs.push({ dataset, subjects: [match[0]!.subject] });
   }
   return { jobs, unmapped };
@@ -51,14 +63,17 @@ export const resource = (path: string) => ({
     env: 'TRADEJS_DATA_ASSETFEED_API_KEY',
   },
 });
-export function settings(raw: unknown, mentions: boolean) {
+export function settings(raw: unknown, spec: Feed) {
+  const mentions = isMentions(spec);
   const p = params(raw, [
     'days',
     'reconstructionDelayMs',
     ...(mentions ? ['baselineDays'] : []),
   ]);
-  const days = p.days === undefined ? 30 : integer(p.days, 7);
-  if (![7, 30, 90, 365].includes(days)) throw Error('Unsupported depth');
+  const days = p.days === undefined ? (isBybit(spec) ? 'auto' : 30) : p.days;
+  const depths = mentions ? [3, 7, 14, 30, 90, 180, 365] : [3, 7, 14, 30, 90];
+  if (days !== 'auto' && (typeof days !== 'number' || !depths.includes(days)))
+    throw Error('Unsupported depth');
   return {
     days,
     reconstructionDelayMs: delayOf(p.reconstructionDelayMs),
@@ -78,54 +93,35 @@ function date(x: unknown) {
     throw Error('Invalid date');
   return ms;
 }
-async function verify(io: IO, slug: string, ticker: string, max: number) {
-  let matches = 0,
-    cursor = '',
-    pages = 0;
-  const seen = new Set<string>();
-  do {
-    if (seen.has(cursor) || ++pages >= max)
-      throw Error('Incomplete directory or request budget');
-    seen.add(cursor);
-    const answer = object(
-      await read(io, 'search', { query: slug, ...(cursor ? { cursor } : {}) }),
-    );
-    if (answer.success === false) throw Error('Search failed');
-    for (const item of list(object(answer.data ?? answer).results)) {
-      const coin = object(item);
-      if (coin.slug === slug) {
-        if (coin.symbol !== ticker) throw Error('Ticker mismatch');
-        matches++;
-      }
-    }
-    const next = answer.meta == null ? null : object(answer.meta).next_cursor;
-    if (next != null && (typeof next !== 'string' || !next))
-      throw Error('Invalid cursor');
-    cursor = next ?? '';
-  } while (cursor);
-  if (matches !== 1) throw Error('Missing or ambiguous slug');
-}
-
 export async function* collect(
   q: Request,
   io: IO,
-  mentions: boolean,
+  spec: Feed,
 ): AsyncGenerator<Page> {
-  const p = settings(q.params, mentions);
+  const mentions = isMentions(spec),
+    dynamic = isBybit(spec);
+  const p = settings(q.params, spec);
   const now = Date.now(),
     closed = Math.floor(now / day) * day;
-  const match = mappings.find(
-    (m) => m.subject === q.subjects[0] && m.availableAt <= now,
+  const [subject] = q.subjects;
+  if (!subject || q.subjects.length !== 1) throw Error('Expected one subject');
+  const pin = mappings.find(
+    (m) => m.subject === subject && m.availableAt <= now,
   );
-  if (!match || q.subjects.length !== 1) throw Error('Unmapped asset');
-  const subject = match.subject;
+  const ticker = dynamic ? bybitTicker(subject) : pin?.ticker;
+  if (!ticker) throw Error('Unmapped asset');
   origin(q, subject, closed, p.reconstructionDelayMs);
-  await verify(io, subject, match.ticker, q.maxRequests);
+  const identity = await resolveAsset(
+    io,
+    ticker,
+    q.maxRequests,
+    dynamic ? undefined : pin?.subject,
+  );
   const answer = object(
     await read(io, 'series', {
       class: 'crypto',
-      identifier: subject,
-      days: String(p.days),
+      identifier: identity.slug,
+      ...(p.days === 'auto' ? {} : { days: String(p.days) }),
       ...(mentions ? { kind: 'mentions' } : {}),
     }),
   );
@@ -133,14 +129,19 @@ export async function* collect(
   const data = object(answer.data);
   if (mentions || data.asset != null) {
     const asset = object(data.asset);
-    if (asset.class !== 'crypto' || asset.identifier !== subject)
+    if (asset.class !== 'crypto' || asset.identifier !== identity.slug)
       throw Error('Wrong asset');
   }
   if (
     !mentions &&
-    (data.scope === 'market' ||
-      data.scope == null ||
-      (data.identifier !== undefined && data.identifier !== subject))
+    (typeof data.scope !== 'string' ||
+      !data.scope ||
+      data.scope === 'market' ||
+      (data.identifier !== undefined && data.identifier !== identity.slug) ||
+      (data.entity_id != null && data.entity_id !== identity.id) ||
+      (!data.asset &&
+        data.identifier !== identity.slug &&
+        data.entity_id !== identity.id))
   )
     throw Error('Wrong sentiment scope');
   if (mentions && data.kind !== undefined && data.kind !== 'mentions')
@@ -178,7 +179,10 @@ export async function* collect(
       start,
       end,
       publishedAt: null,
-      value: { amount: n === null ? null : Number(n) },
+      value: {
+        amount: n === null ? null : Number(n),
+        ...(dynamic ? { slug: identity.slug, assetId: identity.id } : {}),
+      },
     };
     if (start >= q.from && end <= q.to) {
       page.rows.push(row);

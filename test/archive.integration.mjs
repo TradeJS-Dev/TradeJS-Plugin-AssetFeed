@@ -27,9 +27,12 @@ test('collects assetfeed in PostgreSQL and replays a pinned decision offline', a
   process.env.PGOPTIONS = '-c search_path=pg_temp';
   const { closeTimescalePool } = host('@tradejs/infra/timescale/client');
   t.after(() => closeTimescalePool());
-  const { collectProvider, createDataPlan, resolveDataFrame } = host(
-    '@tradejs/node/dataProviders',
-  );
+  const {
+    collectProvider,
+    createDataPlan,
+    resolveDataFrame,
+    providerCoverage,
+  } = host('@tradejs/node/dataProviders');
   const { readProviderArchive } = host('@tradejs/infra/dataProviders');
   const scope = join(root, 'node_modules', '@tradejs');
   mkdirSync(scope, { recursive: true });
@@ -112,28 +115,41 @@ test('collects assetfeed in PostgreSQL and replays a pinned decision offline', a
   const q = request(input, { from: today - 29 * day });
   const date = (t) => new Date(t).toISOString().slice(0, 10);
   let latest = 120;
+  let free = false;
+  let eth = false;
   const http = t.mock.method(globalThis, 'fetch', async (url, { headers }) => {
     assert.equal(headers.get('Authorization'), 'Bearer fixture-only');
     assert.equal(url.host, 'api.assetfeed.com');
     if (url.pathname.endsWith('search_cryptos'))
-      return Response.json({ results: [{ symbol: 'BTC', slug: 'bitcoin' }] });
+      return Response.json({
+        success: true,
+        data: eth
+          ? [{ id: 2, symbol: 'ETH', slug: 'ethereum' }]
+          : [{ id: 1, symbol: 'BTC', slug: 'bitcoin' }],
+        meta: { next_cursor: null, has_more: false },
+      });
     if (url.pathname.endsWith('get_market_index'))
       return Response.json({
         success: true,
         data: {
           scope: 'asset',
+          entity_id: 1,
           as_of: date(today - day),
           series: [{ day: date(today - day), value: 0 }],
         },
       });
+    if (eth) {
+      assert.equal(url.searchParams.get('identifier'), 'ethereum');
+      assert.equal(url.searchParams.has('days'), false);
+    }
     return Response.json({
       success: true,
       data: {
-        asset: { class: 'crypto', identifier: 'bitcoin' },
+        asset: { class: 'crypto', identifier: eth ? 'ethereum' : 'bitcoin' },
         kind: 'mentions',
         series: Array.from({ length: 30 }, (_, i) => ({
-          date: date(today - i * day),
-          value: i === 1 ? latest : 40,
+          date: date(today - (i + (free ? 2 : 0)) * day),
+          value: i === (free ? 0 : 1) ? latest : 40,
         })),
       },
     });
@@ -149,26 +165,33 @@ test('collects assetfeed in PostgreSQL and replays a pinned decision offline', a
   const decision = await read(input, a.snapshot, at);
   const slice = decision.inputs[input.dataset];
   assert.equal(slice.values.mentionsMultiple, 3);
-  const applied = { ...input, mode: 'required' };
-  const manifest = {
+  const manifest = ({ dataset, schemaVersion, projectionVersion }) => ({
     contextRequirements: {
       dataProviders: [
         {
-          dataset: input.dataset,
-          schemaVersion: 1,
-          projectionVersion: 1,
+          dataset,
+          schemaVersion,
+          projectionVersion,
           fields: Object.keys(slice.values),
         },
       ],
     },
-  };
-  const active = await resolveDataFrame(
-    await createDataPlan(root, 'BTCUSDT', manifest, {
-      inputs: [applied],
-      snapshot: a.snapshot,
-    }),
-    at,
+  });
+  const plan = (binding, snapshot, mode, symbol = 'BTCUSDT') =>
+    createDataPlan(root, symbol, manifest(binding), {
+      inputs: [{ ...binding, mode }],
+      snapshot,
+    });
+  const optional = await plan(input, a.snapshot, 'optional');
+  const missing = await resolveDataFrame(optional, at - 1);
+  assert.equal(missing.blocked, undefined);
+  assert.equal(missing.providers[input.dataset].status, 'unavailable');
+  const required = await plan(input, a.snapshot, 'required');
+  assert.equal(
+    (await resolveDataFrame(required, at - 1)).blocked,
+    'DATA_PROVIDER_UNAVAILABLE:' + input.dataset,
   );
+  const active = await resolveDataFrame(required, at);
   assert.equal(
     pkg.beforeEntryGate(
       active.providers[input.dataset],
@@ -179,10 +202,7 @@ test('collects assetfeed in PostgreSQL and replays a pinned decision offline', a
     false,
   );
   const unknown = await resolveDataFrame(
-    await createDataPlan(root, '1000BTCUSDT', manifest, {
-      inputs: [applied],
-      snapshot: a.snapshot,
-    }),
+    await plan(input, a.snapshot, 'required', '1000BTCUSDT'),
     at,
   );
   assert.equal(unknown.blocked, 'DATA_PROVIDER_UNAVAILABLE:' + input.dataset);
@@ -199,4 +219,90 @@ test('collects assetfeed in PostgreSQL and replays a pinned decision offline', a
     0,
   );
   await replay(input, decision);
+
+  free = true;
+  latest = 120;
+  const delayed = pkg.mentionsInput(2);
+  const delayedRequest = request(delayed, {
+    from: today - 30 * day,
+    to: today - day,
+  });
+  const estimate = await collectProvider({
+    ...delayedRequest,
+    operation: 'backfill',
+    params: { reconstructionDelayMs: day },
+  });
+  const end = today + day - 1;
+  const regular = await read(delayed, estimate.snapshot, end);
+  assert.equal(regular.inputs[delayed.dataset].status, 'unavailable');
+  const diagnostic = await read(delayed, estimate.snapshot, today, {
+    diagnostic: true,
+  });
+  assert.equal(diagnostic.inputs[delayed.dataset].values.mentionsMultiple, 3);
+  const observed = await collectProvider(delayedRequest);
+  const delayedPlan = await plan(delayed, observed.snapshot, 'optional');
+  const frame = await resolveDataFrame(delayedPlan, end);
+  const delayedSlice = frame.providers[delayed.dataset];
+  assert.equal(delayedSlice.status, 'available');
+  assert.equal(delayedSlice.periodEnd, today - day);
+  assert.equal(delayedSlice.values.mentionsMultiple, 3);
+  const next = await resolveDataFrame(delayedPlan, end + 1);
+  assert.equal(next.blocked, undefined);
+  assert.equal(next.providers[delayed.dataset].status, 'stale');
+  await replay(delayed, diagnostic, true);
+
+  eth = true;
+  const state = pkg.newState(today);
+  const result = await pkg.collectDue(
+    {
+      collect: collectProvider,
+      coverage: providerCoverage,
+      save: async () => {},
+      now: Date.now,
+    },
+    {
+      projectRoot: root,
+      symbols: ['ETHUSDT'],
+      plan: 'free',
+      maxRequests: 5,
+      signal,
+    },
+    state,
+  );
+  assert.equal(result.charged, 2);
+  assert.equal(result.complete, 1, JSON.stringify(result.status));
+  const ethInput = pkg.bybitMentionsInput(2);
+  const filter = pkg.createMentionFilter(
+    ethInput,
+    { version: 1, minMentions: 100, spikeMultiplier: 3 },
+    () => {},
+  );
+  const ethPlan = await createDataPlan(root, 'ETHUSDT', filter, {
+    inputs: filter.dataInputs,
+    snapshot: result.snapshot,
+  });
+  const count = http.mock.callCount();
+  const decisionFrame = await resolveDataFrame(ethPlan, end);
+  assert.equal(
+    decisionFrame.providers[ethInput.dataset].values.mentionsMultiple,
+    3,
+  );
+  const outcome = await filter.hooks.beforeEntryGate({
+    providers: decisionFrame.providers,
+    decision: {
+      orderPlan: {},
+      signal: { dataDecision: decisionFrame.signalDecision },
+    },
+  });
+  assert.equal(outcome.allow, false);
+  assert.equal(outcome.audit.snapshotId, result.snapshot.hash);
+  const offline = await createDataPlan(root, 'ETHUSDT', filter, {
+    inputs: filter.dataInputs,
+    expected: new Map([[end, decisionFrame.decision]]),
+  });
+  assert.deepEqual(
+    (await resolveDataFrame(offline, end)).decision,
+    decisionFrame.decision,
+  );
+  assert.equal(http.mock.callCount(), count);
 });

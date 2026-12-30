@@ -4,6 +4,10 @@
 
 Compare a coin’s daily mention count with the mean of the preceding 28 UTC days. With 120 mentions against a mean of 40 the multiple is 3. The plugin starts in observation mode. Measure the effect on trading results separately.
 
+> **[Trading risks](https://docs.tradejs.dev/introduction/trading-risks)**
+>
+> Data can be delayed or incomplete. The data and examples do not constitute investment advice. Trading can result in losses.
+
 ## Choose a day
 
 [AssetFeed confirmed](https://github.com/TradeJS-Dev/TradeJS/issues/107#issuecomment-7792368501) a 24-hour delay for free keys. Paid keys receive yesterday’s summary by 12:00 UTC. Set `--plan` and choose the matching strategy input.
